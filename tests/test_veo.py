@@ -9,6 +9,7 @@ Run: python -m pytest tests -q
 import copy
 import io
 import json
+import os
 import random
 import re
 import shutil
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -133,6 +135,10 @@ class Net:
         return [c for c in self.calls if host_part in c["url"]]
 
 
+PROXY_ENV = ("VEO_PROXY", "VEO_PROXY_FILES", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     def refuse(*a, **k):
@@ -143,6 +149,8 @@ def offline(monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda s: None)
     for var in ("YT_DLP_COOKIES_FILE", "YOUTUBE_COOKIES_FILE", "YT_DLP_COOKIES_FROM_BROWSER",
                 "BGUTIL_BASE_URL", "YT_DLP_PLAYER_CLIENT", "YT_DLP_YOUTUBE_FORMATS"):
+        monkeypatch.delenv(var, raising=False)
+    for var in PROXY_ENV:
         monkeypatch.delenv(var, raising=False)
 
 
@@ -967,3 +975,502 @@ def test_platform_password_never_leaves_the_request(monkeypatch, net, tmp_path, 
                         ("job", json.dumps(job)), ("paths", " ".join(str(p) for p in tmp_path.rglob("*")))]:
         assert PLANT not in text and "plant@example" not in text, where
     assert not any("Authorization" in c["headers"] for c in net.calls)
+
+
+# ── VEO_PROXY: only VEO's own requests go through the proxy ─────────────────
+
+PROXY_PW = "PLANTPROXYPW_7c1"
+PROXY = f"http://plantuser:{PROXY_PW}@proxy.example.test:8080"
+OTHER = "http://other.invalid:1"
+PROXY_BAD = "VEO_PROXY is set but is not a proxy address of the form http://user:password@host:port"
+FILES_BAD = "VEO_PROXY_FILES must be yes or no"
+PROXY_PIECES = (PROXY_PW, "plantuser", "proxy.example.test", ":8080")
+PANO_ROWS = [api_row("panorama", 2048), api_row("standard", 480)]     # "best" picks the panorama: one probe, one stream
+
+
+def machine_proxies(monkeypatch):
+    """What a server's own environment could say: every one of these must lose to VEO_PROXY for VEO hosts."""
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(var, OTHER)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+
+
+def run_flow(net, tmp_path, rows=None):
+    """Both API calls, the panorama probe and the file stream, the way a job makes them."""
+    serve(net, rows=PANO_ROWS if rows is None else rows, file_route=file_server())
+    r = extract(MATCH)
+    p = veo.download_file(r, str(tmp_path / "o.mp4"), "best")
+    assert p.status == "done", p.error
+
+
+def test_proxy_s1_unset_or_empty_leaves_every_request_as_before(net, tmp_path, monkeypatch):
+    sent = []
+    real = requests.request
+    monkeypatch.setattr(requests, "request", lambda *a, **k: sent.append(k) or real(*a, **k))
+    monkeypatch.setenv("VEO_PROXY_FILES", "garbage")      # means nothing without a proxy
+    monkeypatch.setenv("HTTPS_PROXY", OTHER)              # the machine's own setting is not touched
+    for value in (None, "", "   "):
+        if value is not None:
+            monkeypatch.setenv("VEO_PROXY", value)
+        net.calls.clear()
+        sent.clear()
+        run_flow(net, tmp_path)
+        assert len(net.calls) == 4 and len(sent) == 4
+        assert all("proxies" not in k for k in sent)
+        assert all(c["kw"]["proxies"].get("https") == OTHER for c in net.calls)
+        assert veo._proxies_for(API_MATCH) is None and veo._proxies_for(CDN_480) is None
+        assert veo._route_line() == "route: api=direct files=direct"
+
+
+def test_proxy_s2_veo_requests_go_through_the_proxy(net, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    run_flow(net, tmp_path)
+    api, cdn = net.to("app.veo.co"), net.to("c.veocdn.com")
+    assert len(api) == 2 and len(cdn) == 2        # match, list | the panorama probe, the file
+    for c in api + cdn:
+        assert c["kw"]["proxies"]["https"] == PROXY and c["kw"]["proxies"]["http"] == PROXY
+    net.calls.clear()
+    serve(net, file_route=file_server())
+    assert veo.check(MATCH) == 0
+    assert [c["kw"]["proxies"]["https"] for c in net.calls] == [PROXY] * 3        # match, list, the 1 KiB read
+    assert "route: api=proxy files=proxy" in capsys.readouterr().out
+    net.calls.clear()
+    net.routes["https://x1.veocdn.com/a/b.mp4"] = file_server()                    # any *.veocdn.com host is VEO's
+    assert veo.download_file(extract("https://x1.veocdn.com/a/b.mp4"), str(tmp_path / "p.mp4")).status == "done"
+    assert [c["kw"]["proxies"]["https"] for c in net.calls] == [PROXY]
+    # the host decides, from the request's own URL; any other host is refused and nothing is sent
+    net.calls.clear()
+    for url in ("https://example.test/x", "https://app.veo.co.evil.test/api", "https://evilveocdn.com/a.mp4",
+                "https://c.veocdn.com.evil.test/a.mp4", "https://veo.co/x", "not a url"):
+        with pytest.raises(ExtractionError) as e:
+            veo._http_get(url, {})
+        assert e.value.stage == "proxy-route" and not any(p in str(e.value) for p in PROXY_PIECES)
+    assert net.calls == []
+    monkeypatch.setattr(veo, "API_URL", "https://veo-probe.invalid/api/app/matches/")
+    assert veo._proxies_for("https://veo-probe.invalid/api/app/matches/x")["https"] == PROXY
+    with pytest.raises(ExtractionError):
+        veo._proxies_for(API_MATCH)
+
+
+# n.com and o.co are suffixes of the VEO host they hide: a check that compares hosts by suffix lets them through
+BACKSLASH_LINKS = ["https://evil.invalid\\@c.veocdn.com/x.mp4", "https://evil.invalid\\@app.veo.co/api/app/matches/x",
+                   "https://n.com\\@c.veocdn.com/x.mp4", "https://o.co\\@app.veo.co/api/app/matches/x"]
+
+
+def test_proxy_s2b_a_link_the_two_parsers_read_differently_is_never_sent(net, tmp_path, monkeypatch):
+    """urlsplit reads c.veocdn.com, requests connects to evil.invalid: with or without VEO_PROXY nothing may be sent."""
+    for url in BACKSLASH_LINKS:
+        assert veo.urlsplit(url).hostname in ("c.veocdn.com", "app.veo.co")
+        assert urllib3.util.parse_url(url).host == url.split("//")[1].split("\\")[0]
+        assert veo._agreed_host(url) == "" and veo._host_kind(url) is None and not veo._host_ok(url)
+    for proxy in (PROXY, None):
+        if proxy:
+            monkeypatch.setenv("VEO_PROXY", proxy)
+        for url in BACKSLASH_LINKS:
+            net.calls.clear()
+            with pytest.raises(ExtractionError) as e:
+                extract(url)
+            assert e.value.stage == "link" and not any(p in str(e.value) for p in PROXY_PIECES)
+            p = veo.download_file(ExtractResult(title="t", platform="veo", video_files=[{"url": url, "mime_type": "video/mp4", "render_type": "standard"}]),
+                                  str(tmp_path / "o.mp4"))
+            assert p.status == "error"
+            assert net.calls == []
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    with pytest.raises(ExtractionError) as e:
+        veo._http_get(BACKSLASH_LINKS[0], {})
+    assert e.value.stage == "proxy-route" and net.calls == []
+
+
+BAD_LINKS = ["https://[c.veocdn.com/x.mp4", "https://[::1/x.mp4"]      # urlsplit itself raises ValueError on these
+
+
+def test_proxy_r1_a_link_urlsplit_cannot_parse_is_refused_not_raised(net, tmp_path, monkeypatch, capsys):
+    """One malformed row in VEO's list must not fail the job, with or without VEO_PROXY (as 652998d)."""
+    good = api_row("standard", 1080)
+    for proxy in (None, PROXY):
+        if proxy:
+            monkeypatch.setenv("VEO_PROXY", proxy)
+        for bad in BAD_LINKS:
+            with pytest.raises(ValueError):
+                urlsplit(bad)
+            assert veo._agreed_host(bad) == "" and veo._host_kind(bad) is None and veo._host_ok(bad) is False
+            brow = {"url": bad, "mime_type": "video/mp4", "render_type": "standard", "height": 2160, "width": 3840}
+            assert veo.eligible_rows([brow, good]) == [good]
+            assert veo.choose_file([brow, good], "best", True) == good
+            net.calls.clear()
+            serve(net, rows=[good], file_route=file_server())
+            p = veo.download_file(ExtractResult(title="t", platform="veo", video_files=[brow, good]), str(tmp_path / "o.mp4"))
+            assert p.status == "done", p.error
+            assert all(c["url"] == good["url"] for c in net.to("veocdn"))
+            net.calls.clear()
+            with pytest.raises(ExtractionError) as e:
+                veo.VeoExtractor().extract(bad)      # extractors.extract() itself raises on such a link before VEO is asked, as before
+            assert e.value.stage == "link" and net.calls == []
+            assert veo.check(bad) == 1
+            assert capsys.readouterr().out.splitlines()[-1] == "RESULT FAIL link -"
+    with pytest.raises(ExtractionError) as e:                  # the routing function refuses it too (VEO_PROXY is still set)
+        veo._http_get(BAD_LINKS[0], {})
+    assert e.value.stage == "proxy-route" and net.calls == []
+
+
+def test_proxy_l1_an_environment_proxy_never_carries_a_veo_request(net, tmp_path, monkeypatch, capsys):
+    """What the route line says is what happens: files=direct means no proxy at all, ALL_PROXY or not."""
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    monkeypatch.setenv("VEO_PROXY_FILES", "no")
+    for env in ({"ALL_PROXY": OTHER}, {"all_proxy": OTHER}, {"HTTPS_PROXY": OTHER}, {"HTTP_PROXY": OTHER, "NO_PROXY": "app.veo.co"}):
+        for var in PROXY_ENV:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("VEO_PROXY", PROXY)
+        monkeypatch.setenv("VEO_PROXY_FILES", "no")
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        net.calls.clear()
+        run_flow(net, tmp_path)
+        api_calls, cdn_calls = net.to("app.veo.co"), net.to("c.veocdn.com")
+        assert len(api_calls) == 2 and len(cdn_calls) == 2, env
+        for c in api_calls:
+            assert requests.utils.select_proxy(c["url"], c["kw"]["proxies"]) == PROXY, env
+        for c in cdn_calls:
+            assert requests.utils.select_proxy(c["url"], c["kw"]["proxies"]) is None, env
+        net.calls.clear()
+        serve(net, file_route=file_server())
+        assert veo.check(MATCH) == 0
+        assert "route: api=proxy files=direct" in capsys.readouterr().out
+        assert requests.utils.select_proxy(CDN_1080, net.to("c.veocdn.com")[0]["kw"]["proxies"]) is None
+    monkeypatch.delenv("VEO_PROXY_FILES")      # files=yes: the proxy, never the machine's one
+    for k, v in {"ALL_PROXY": OTHER}.items():
+        monkeypatch.setenv(k, v)
+    net.calls.clear()
+    run_flow(net, tmp_path)
+    assert {requests.utils.select_proxy(c["url"], c["kw"]["proxies"]) for c in net.calls} == {PROXY}
+
+
+def test_proxy_l2_a_redirect_off_VEO_hosts_is_refused(net, tmp_path, monkeypatch):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    net.routes[API_MATCH] = resp(302, b"", {"Location": "http://not-veo.invalid/steal"})
+    with pytest.raises(ExtractionError) as e:
+        extract(MATCH)
+    assert e.value.stage == "proxy-route" and not any(p in str(e.value) for p in PROXY_PIECES)
+    assert [c["url"] for c in net.calls] == [API_MATCH]                       # the hop off VEO's hosts was never sent
+    for target in ("https://veocdn.com.evil.test/a.mp4", "https://evil.invalid\\@c.veocdn.com/a.mp4", "//example.test/a.mp4"):
+        net.calls.clear()
+        net.routes[CDN_480] = resp(307, b"", {"Location": target})
+        with pytest.raises(ExtractionError) as e:
+            veo._http_get(CDN_480, {}, stream=True)
+        assert e.value.stage == "proxy-route" and [c["url"] for c in net.calls] == [CDN_480]
+    # a redirect between VEO's own hosts is followed, every hop through the proxy, and a loop ends
+    net.calls.clear()
+    net.routes[CDN_480] = resp(302, b"", {"Location": "https://x1.veocdn.com/a/b.mp4"})
+    net.routes["https://x1.veocdn.com/a/b.mp4"] = file_server()
+    r = veo._http_get(CDN_480, {}, stream=True)
+    assert r.status_code == 200 and [c["url"] for c in net.calls] == [CDN_480, "https://x1.veocdn.com/a/b.mp4"]
+    assert [c["kw"]["proxies"]["https"] for c in net.calls] == [PROXY, PROXY]
+    r.close()
+    net.calls.clear()
+    net.routes[CDN_480] = lambda request, n: resp(302, b"", {"Location": "/again"}) if n == 1 else resp(302, b"", {"Location": CDN_480})
+    net.routes["https://c.veocdn.com/again"] = resp(302, b"", {"Location": CDN_480})
+    with pytest.raises(requests.exceptions.TooManyRedirects):
+        veo._http_get(CDN_480, {}, stream=True)
+    assert len(net.calls) == veo._MAX_REDIRECTS + 1
+
+
+def test_proxy_l3_a_failure_carries_no_proxy_address_in_its_traceback(net, tmp_path, monkeypatch):
+    import traceback
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    leaky = f"HTTPSConnectionPool(host='app.veo.co'): proxy {PROXY} 407 Proxy Authentication Required"
+
+    def text(exc):
+        return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+    FURL = api_row("standard", 1080)["url"]
+    net.routes[API_MATCH] = requests.exceptions.ProxyError(leaky)
+    with pytest.raises(ExtractionError) as e:
+        extract(MATCH)
+    assert e.value.__cause__ is None and e.value.__suppress_context__ and "through VEO_PROXY" in str(e.value)
+    assert not any(p in text(e.value) for p in PROXY_PIECES)
+    serve(net, file_route=requests.exceptions.ProxyError(leaky))
+    state = {"have": 0, "total": None}
+    with pytest.raises(veo._Retry) as e:
+        veo._stream_to(FURL, str(tmp_path / "o.part"), DownloadProgress(), None, state)
+    assert e.value.__cause__ is None and e.value.__suppress_context__ and not any(p in text(e.value) for p in PROXY_PIECES)
+    net.routes[FURL] = resp(200, DATA, {"Content-Length": str(SIZE)}, fault_after=100)
+    net.routes[FURL].raw.read1 = lambda amt=None, decode_content=None: (_ for _ in ()).throw(requests.exceptions.ProxyError(leaky))
+    with pytest.raises(veo._Retry) as e:
+        veo._stream_to(FURL, str(tmp_path / "o.part"), DownloadProgress(), None, {"have": 0, "total": None})
+    assert e.value.__cause__ is None and e.value.__suppress_context__ and not any(p in text(e.value) for p in PROXY_PIECES)
+
+
+def test_proxy_r4_the_self_check_reports_a_file_read_redirected_off_VEO(net, monkeypatch, capsys):
+    """check() ends with a RESULT line, not a traceback, when the 1 KiB read is sent off VEO's hosts (as the API-host redirect does)."""
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    serve(net, file_route=resp(302, b"", {"Location": "https://evil.invalid/steal.mp4"}))
+    assert veo.check(MATCH) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == "RESULT FAIL proxy-route -"
+    assert "this request is not to a VEO host, so it was not sent" in out[-2]
+    assert not any(piece in "\n".join(out) for piece in PROXY_PIECES)
+    assert not net.to("evil.invalid")                      # the hop off VEO's hosts was never sent
+    net.calls.clear()
+    net.routes[API_MATCH] = resp(302, b"", {"Location": "https://evil.invalid/api"})
+    assert veo.check(MATCH) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == "RESULT FAIL proxy-route -"
+
+
+def test_proxy_r6_a_redirect_hop_that_is_not_https_is_refused_before_it_is_sent(net, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    for target in ("http://c.veocdn.com/a/b.mp4", "ftp://c.veocdn.com/a/b.mp4", "HTTP://x1.veocdn.com/a/b.mp4"):
+        net.calls.clear()
+        net.routes[CDN_480] = resp(302, b"", {"Location": target})
+        net.routes[target] = file_server()                  # reachable if it were sent
+        with pytest.raises(ExtractionError) as e:
+            veo._http_get(CDN_480, {}, stream=True)
+        assert e.value.stage == "proxy-route" and not any(p in str(e.value) for p in PROXY_PIECES)
+        assert [c["url"] for c in net.calls] == [CDN_480], target
+    net.calls.clear()
+    net.routes[API_MATCH] = resp(301, b"", {"Location": "http://app.veo.co/api/app/matches/x"})
+    with pytest.raises(ExtractionError) as e:
+        extract(MATCH)
+    assert e.value.stage == "proxy-route" and [c["url"] for c in net.calls] == [API_MATCH]
+    serve(net, file_route=resp(307, b"", {"Location": "http://c.veocdn.com/a.mp4"}))
+    net.calls.clear()
+    assert veo.check(MATCH) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == "RESULT FAIL proxy-route -"
+    assert not [c for c in net.calls if c["url"].startswith("http://")]
+    net.calls.clear()                                       # an https hop, relative or scheme-relative, is still followed
+    for target, final in (("/again/b.mp4", "https://c.veocdn.com/again/b.mp4"), ("//x2.veocdn.com/a.mp4", "https://x2.veocdn.com/a.mp4")):
+        net.routes[CDN_480] = resp(302, b"", {"Location": target})
+        net.routes[final] = file_server()
+        r = veo._http_get(CDN_480, {}, stream=True)
+        assert r.status_code == 200 and net.calls[-1]["url"] == final
+        r.close()
+
+
+def test_proxy_r7_a_redirect_target_is_read_the_way_requests_reads_it(net, monkeypatch):
+    """A UTF-8 Location arrives as latin-1 text; requests decodes it as UTF-8 and the hop loop must too. An empty Location is no redirect."""
+    sent = ("/gate/x" + chr(0xe9) + ".mp4").encode("utf-8").decode("latin-1")      # what http.client hands over for a UTF-8 header
+    want = "https://c.veocdn.com/gate/x%C3%A9.mp4"
+    net.routes[CDN_480] = resp(302, b"", {"Location": sent})
+    net.routes[want] = file_server()
+    seen = {}
+    for label in ("requests", "hop loop"):
+        net.calls.clear()
+        if label == "hop loop":
+            monkeypatch.setenv("VEO_PROXY", PROXY)
+        r = veo._http_get(CDN_480, {}, stream=True)
+        seen[label] = (r.status_code, [c["url"] for c in net.calls])
+        r.close()
+    assert seen["hop loop"] == seen["requests"] == (200, [CDN_480, want])
+    for target in ("https://evil.invalid/x" + chr(0xc3) + chr(0xa9), "http://c.veocdn.com/x" + chr(0xc3) + chr(0xa9)):   # every hop is still checked
+        net.calls.clear()
+        net.routes[CDN_480] = resp(302, b"", {"Location": target})
+        with pytest.raises(ExtractionError) as e:
+            veo._http_get(CDN_480, {}, stream=True)
+        assert e.value.stage == "proxy-route" and [c["url"] for c in net.calls] == [CDN_480]
+    for headers in ({"Location": ""}, {}):                        # no target: that answer comes back, as requests returns it
+        net.routes[CDN_480] = resp(302, b"", headers)
+        seen = {}
+        for label in ("requests", "hop loop"):
+            net.calls.clear()
+            if label == "requests":
+                monkeypatch.delenv("VEO_PROXY")
+            else:
+                monkeypatch.setenv("VEO_PROXY", PROXY)
+            r = veo._http_get(CDN_480, {}, stream=True)
+            seen[label] = (r.status_code, [c["url"] for c in net.calls])
+            r.close()
+        assert seen["hop loop"] == seen["requests"] == (302, [CDN_480]), headers
+
+
+def test_proxy_r8_every_hop_takes_the_route_of_its_own_host(net, monkeypatch):
+    """With VEO_PROXY_FILES=no a hop to the API host goes through the proxy and a hop to the file host goes direct, whichever host the request started on."""
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    monkeypatch.setenv("VEO_PROXY_FILES", "no")
+    to_api, to_file = API_VIDEOS, "https://x1.veocdn.com/a/b.mp4"
+    for start, hop in ((CDN_480, to_api), (API_MATCH, to_file)):
+        net.calls.clear()
+        net.routes[start] = resp(302, b"", {"Location": hop})
+        net.routes[hop] = file_server()
+        veo._http_get(start, {}, stream=True).close()
+        assert [c["url"] for c in net.calls] == [start, hop]
+        assert [requests.utils.select_proxy(c["url"], c["kw"]["proxies"]) for c in net.calls] ==             [None if start == CDN_480 else PROXY, PROXY if hop == to_api else None]
+
+
+def test_proxy_r5_the_CA_bundle_is_read_from_the_environment_like_requests_does(net, tmp_path, monkeypatch):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    monkeypatch.setenv("HTTPS_PROXY", OTHER)                # nothing else from the environment may count
+    net.routes[CDN_1080] = file_server()
+    oracle = requests.Session()
+    for env, want in (({}, True), ({"REQUESTS_CA_BUNDLE": "/ca/req.pem"}, "/ca/req.pem"), ({"CURL_CA_BUNDLE": "/ca/curl.pem"}, "/ca/curl.pem"),
+                      ({"REQUESTS_CA_BUNDLE": "/ca/req.pem", "CURL_CA_BUNDLE": "/ca/curl.pem"}, "/ca/req.pem"),
+                      ({"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": "/ca/curl.pem"}, "/ca/curl.pem")):
+        for var in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            monkeypatch.delenv(var, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        net.calls.clear()
+        r = veo._http_get(CDN_1080, {}, stream=True)
+        r.close()
+        assert requests.utils.select_proxy(CDN_1080, net.calls[0]["kw"]["proxies"]) == PROXY
+        assert net.calls[0]["kw"]["verify"] == want == oracle.merge_environment_settings(CDN_1080, {}, None, True, None)["verify"], env
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/ca/req.pem")  # with VEO_PROXY unset the request is exactly as before: no verify argument
+    monkeypatch.delenv("VEO_PROXY")
+    sent = []
+    real = requests.request
+    monkeypatch.setattr(requests, "request", lambda *a, **k: sent.append(k) or real(*a, **k))
+    veo._http_get(CDN_1080, {}, stream=True).close()
+    assert len(sent) == 1 and "verify" not in sent[0] and "proxies" not in sent[0]
+
+
+def test_proxy_s3_files_follow_VEO_PROXY_FILES(net, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    machine_proxies(monkeypatch)
+    for value in (None, "", "yes"):
+        if value is not None:
+            monkeypatch.setenv("VEO_PROXY_FILES", value)
+        net.calls.clear()
+        run_flow(net, tmp_path)
+        assert all(c["kw"]["proxies"]["https"] == PROXY for c in net.calls)
+        assert veo._route_line() == "route: api=proxy files=proxy"
+    monkeypatch.setenv("VEO_PROXY_FILES", "no")
+    monkeypatch.delenv("NO_PROXY", raising=False)      # so the machine's HTTPS_PROXY would apply to a request that carries no proxies of its own
+    monkeypatch.delenv("no_proxy", raising=False)
+    net.calls.clear()
+    run_flow(net, tmp_path)
+    assert all(c["kw"]["proxies"]["https"] == PROXY for c in net.to("app.veo.co")) and len(net.to("app.veo.co")) == 2
+    cdn = net.to("c.veocdn.com")
+    assert len(cdn) == 2
+    for c in cdn:        # direct for real: neither VEO_PROXY nor the machine's own HTTPS_PROXY / ALL_PROXY
+        assert not c["kw"]["proxies"].get("https") and not c["kw"]["proxies"].get("http")
+    net.calls.clear()
+    serve(net, file_route=file_server())
+    assert veo.check(MATCH) == 0
+    assert "route: api=proxy files=direct" in capsys.readouterr().out
+    for bad in ("maybe", "NO", "Yes", "true", "1", "nox"):
+        monkeypatch.setenv("VEO_PROXY_FILES", bad)
+        net.calls.clear()
+        with pytest.raises(ExtractionError) as e:
+            extract(MATCH)
+        assert str(e.value) == FILES_BAD and e.value.stage == "proxy-config"
+        assert net.calls == []
+
+
+BAD_PROXIES = ["socks5://plantuser:PLANTPROXYPW_7c1@proxy.example.test:1080", "plantuser:PLANTPROXYPW_7c1@proxy.example.test:8080",
+               "http://plantuser:PLANTPROXYPW_7c1@proxy.example.test", "http://plantuser:PLANTPROXYPW_7c1@proxy.example.test:port",
+               "http://plantuser:PLANTPROXYPW_7c1@proxy.example.test:99999", "ftp://plantuser:PLANTPROXYPW_7c1@proxy.example.test:21",
+               "http://plantuser:PLANTPROXYPW_7c1@:8080", "http://plantuser:PLANTPROXYPW_7c1@proxy.example.test:8080/some/path",
+               "http://plantuser:PLANTPROXYPW_7c1@proxy.example.test:8080?x=1", "PLANTPROXYPW_7c1", "http://[::1"]
+
+
+@pytest.mark.parametrize("bad", BAD_PROXIES)
+def test_proxy_s4_a_bad_address_is_an_error_never_a_direct_request(net, tmp_path, monkeypatch, capsys, bad):
+    monkeypatch.setenv("VEO_PROXY", bad)
+    serve(net, file_route=file_server())
+    with pytest.raises(ExtractionError) as e:
+        extract(MATCH)
+    assert str(e.value) == PROXY_BAD and e.value.stage == "proxy-config"
+    p = veo.download_file(ExtractResult(title="t", platform="veo", video_files=[api_row("standard", 1080)]),
+                          str(tmp_path / "o.mp4"), "1080p")
+    assert p.status == "error" and p.error == PROXY_BAD
+    assert veo.check(MATCH) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "RESULT FAIL proxy-config -" and PROXY_BAD in out
+    assert not any(piece in out + p.error for piece in PROXY_PIECES)
+    assert net.calls == []
+
+
+def test_proxy_s5_env_cannot_redirect_or_bypass_veo_requests(net, tmp_path, monkeypatch):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    machine_proxies(monkeypatch)
+    run_flow(net, tmp_path)
+    calls = net.to("app.veo.co") + net.to("c.veocdn.com")
+    assert len(calls) == 4
+    for c in calls:
+        assert c["kw"]["proxies"]["https"] == PROXY
+        assert requests.utils.select_proxy(c["url"], c["kw"]["proxies"]) == PROXY        # what the adapter would use
+
+
+def test_proxy_s6_the_proxy_address_never_appears_anywhere(monkeypatch, net, tmp_path, caplog, capsys):
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    caplog.set_level("DEBUG")
+    leaky = f"HTTPSConnectionPool(host='app.veo.co'): proxy {PROXY} 407 Proxy Authentication Required"
+    api, job = api_job(monkeypatch, tmp_path, MATCH, "veo")
+    texts = []
+    for refusal in (requests.exceptions.ProxyError(leaky), requests.exceptions.ConnectTimeout(leaky),
+                    requests.exceptions.ConnectionError(leaky)):
+        net.calls.clear()
+        net.routes[API_MATCH] = refusal
+        api._process_job("6662f930")
+        assert job["status"] == "error"
+        assert job["error"] == f"Could not reach VEO's match API through VEO_PROXY: {type(refusal).__name__}"
+        assert len(net.calls) == 2
+        texts += [json.dumps(job)]
+        assert veo.check(MATCH) == 1
+        out = capsys.readouterr().out
+        assert "through VEO_PROXY" in out and out.splitlines()[-1] == "RESULT FAIL match-api unreachable"
+        texts.append(out)
+    # the file host refusing the tunnel
+    serve(net, file_route=requests.exceptions.ProxyError(leaky))
+    r = extract(MATCH)
+    p = veo.download_file(r, str(tmp_path / "o.mp4"), "1080p")
+    assert p.status == "error"
+    texts += [p.error, json.dumps(p.__dict__, default=str)]
+    assert veo.check(MATCH) == 1
+    texts.append(capsys.readouterr().out)
+    # a bad address, through the whole job
+    monkeypatch.setenv("VEO_PROXY", "socks5://plantuser:PLANTPROXYPW_7c1@proxy.example.test:1080")
+    api._process_job("6662f930")
+    assert job["error"] == PROXY_BAD
+    api._persist_jobs()
+    texts += [(tmp_path / "jobs.json").read_bytes().decode("utf-8", "replace"), json.dumps(job), " ".join(caplog.messages),
+              " ".join(str(c["headers"]) for c in net.calls)]
+    for text in texts:
+        assert not any(piece in text for piece in PROXY_PIECES), text[:200]
+
+
+@pytest.mark.parametrize("env,line", [
+    ({"VEO_PROXY": PROXY}, "route: api=proxy files=proxy"),
+    ({"VEO_PROXY": PROXY, "VEO_PROXY_FILES": "no"}, "route: api=proxy files=direct"),
+    ({}, "route: api=direct files=direct"),
+])
+def test_proxy_s7_the_self_check_names_its_route(net, monkeypatch, capsys, env, line):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    serve(net, file_route=file_server())
+    assert veo.check(MATCH) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("VEO check:") and out[1] == line and out[-1] == "RESULT OK"
+    assert not any(piece in "\n".join(out) for piece in PROXY_PIECES)
+    monkeypatch.setenv("VEO_PROXY", "nonsense")
+    assert veo.check(MATCH) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == "RESULT FAIL proxy-config -"
+
+
+def test_proxy_s8_only_veo_py_knows_the_setting_and_no_proxy_variable_is_set(net, tmp_path, monkeypatch):
+    skip = {"tests", ".git", "__pycache__", ".pytest_cache"}
+    readers = [str(p.relative_to(ROOT)).replace("\\", "/") for p in ROOT.rglob("*.py")
+               if not skip & set(p.relative_to(ROOT).parts) and "VEO_PROXY" in p.read_text(encoding="utf-8", errors="replace")]
+    assert readers == ["extractors/veo.py"]
+    tail = "_PRO" + "XY"      # split so this very file does not read as a writer
+    writers = re.compile(rf"environ\[.(HTTPS?|ALL|NO){tail}|put" + "env" + rf"|setdefault\(.(HTTPS?|ALL){tail}|environ\.update")
+    assert [p.name for p in ROOT.rglob("*.py") if not skip & set(p.relative_to(ROOT).parts)
+            and writers.search(p.read_text(encoding="utf-8", errors="replace"))] == []
+    monkeypatch.setenv("VEO_PROXY", PROXY)
+    before = dict(os.environ)
+    run_flow(net, tmp_path)
+    assert dict(os.environ) == before
+    assert not any(v in os.environ for v in PROXY_ENV if v != "VEO_PROXY")
+
+
+def test_proxy_s9_the_suite_does_not_depend_on_the_machine():
+    if os.environ.get("VEO_S9_INNER"):
+        assert not [v for v in PROXY_ENV if v in os.environ]      # the autouse fixture removed all of them
+        return
+    env = dict(os.environ, VEO_S9_INNER="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update({v: "http://machine.invalid:9" for v in PROXY_ENV})
+    env["NO_PROXY"] = env["no_proxy"] = "*"
+    done = subprocess.run([sys.executable, "-m", "pytest", str(Path(__file__)), "-q", "-p", "no:cacheprovider",
+                           "-k", "test_proxy_s9 or test_proxy_s1_ or test_api_requests_use_default"],
+                          cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout[-1500:]
+    assert " passed" in done.stdout and "failed" not in done.stdout
