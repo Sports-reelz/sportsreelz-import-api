@@ -18,7 +18,7 @@ import re
 import shutil
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 import urllib3
@@ -40,6 +40,7 @@ API_TIMEOUT = (15, 30)
 FILE_TIMEOUT = (15, 60)
 CHUNK = 1024 * 1024
 ATTEMPTS = 5
+_MAX_REDIRECTS = 5
 BACKOFF = (2, 4, 8, 16)
 
 # The link pattern the old downloader tool accepted for VEO matches.
@@ -51,7 +52,107 @@ _CAPS = {"1080p": 1080, "720p": 720, "480p": 480}
 # ── the one place a request leaves this module ──────────────────────────────
 
 def _http_get(url, headers, *, stream=False, timeout=API_TIMEOUT):
-    return requests.request("GET", url, headers=headers, stream=stream, timeout=timeout)
+    proxies = _proxies_for(url)
+    if proxies is None:
+        return requests.request("GET", url, headers=headers, stream=stream, timeout=timeout)
+    # VEO_PROXY is set: the proxies argument is the whole truth (trust_env=False keeps ALL_PROXY, NO_PROXY and friends out of
+    # it), and a redirect is followed here so each hop goes through the routing function: a hop off VEO's hosts is refused.
+    # The one thing taken from the environment is the CA bundle, the way requests.Session.merge_environment_settings reads it.
+    verify = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or True
+    with requests.Session() as session:
+        session.trust_env = False
+        for _ in range(_MAX_REDIRECTS + 1):
+            r = session.request("GET", url, headers=headers, stream=stream, timeout=timeout, proxies=proxies,
+                                verify=verify, allow_redirects=False)
+            target = session.get_redirect_target(r)      # as requests reads it: a UTF-8 Location is decoded, none is no redirect
+            if not target:
+                return r
+            url = urljoin(r.url, target)
+            r.close()
+            proxies = _proxies_for(url)
+            if urlsplit(url).scheme != "https":
+                raise _fail("VEO_PROXY is set and this redirect is not to an https address, so it was not sent", "proxy-route")
+    raise requests.exceptions.TooManyRedirects(f"more than {_MAX_REDIRECTS} redirects")
+
+
+# ── the VEO-only proxy ──────────────────────────────────────────────────────
+# VEO_PROXY=http://user:password@host:port sends only requests to VEO's own hosts through that proxy.
+# Nothing else in the service reads it, and nothing here sets HTTPS_PROXY and friends.
+
+_PROXY_BAD = "VEO_PROXY is set but is not a proxy address of the form http://user:password@host:port"
+_FILES_BAD = "VEO_PROXY_FILES must be yes or no"
+
+
+def _proxy_config():
+    """None when VEO_PROXY is unset or empty, else (proxy address, files go through it). A bad value is an error, never a direct request."""
+    raw = os.environ.get("VEO_PROXY", "").strip()
+    if not raw:
+        return None
+    try:
+        p = urlsplit(raw)
+        ok = (p.scheme in ("http", "https") and bool(p.hostname) and p.port is not None
+              and p.path in ("", "/") and not p.query and not p.fragment)
+    except ValueError:
+        ok = False
+    if not ok:
+        raise _fail(_PROXY_BAD, "proxy-config")
+    files = os.environ.get("VEO_PROXY_FILES", "").strip()
+    if files not in ("", "yes", "no"):
+        raise _fail(_FILES_BAD, "proxy-config")
+    return raw, files != "no"
+
+
+def _agreed_host(url):
+    """The url's host, lowercased, only when urlsplit and urllib3 (the parser requests connects with) read the same one, else ''.
+    A backslash before an @ makes one of them read c.veocdn.com and the other evil.invalid."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        return host if host == (urllib3.util.parse_url(url).host or "").lower() else ""
+    except ValueError:
+        return ""
+
+
+def _host_kind(url):
+    """'api' for the match API's host, 'files' for veocdn.com hosts, None for any other host."""
+    host = _agreed_host(url)
+    api_host = _agreed_host(API_URL)
+    if host and host == api_host:
+        return "api"
+    if host == "veocdn.com" or host.endswith(".veocdn.com"):
+        return "files"
+    return None
+
+
+def _proxies_for(url):
+    """The one routing function. None = no proxies argument (VEO_PROXY unset). A dict is requests' proxies argument:
+    a set VEO_PROXY wins over HTTPS_PROXY / ALL_PROXY / NO_PROXY, and 'direct' is explicit too."""
+    cfg = _proxy_config()
+    if cfg is None:
+        return None
+    proxy, files_via_proxy = cfg
+    kind = _host_kind(url)
+    if kind is None:
+        raise _fail("VEO_PROXY is set and this request is not to a VEO host, so it was not sent", "proxy-route")
+    if kind == "files" and not files_via_proxy:
+        return {"http": None, "https": None}
+    return {"http": proxy, "https": proxy}
+
+
+def _via(url):
+    """' through VEO_PROXY' when this request goes through the proxy, else ''."""
+    try:
+        proxies = _proxies_for(url)
+    except ExtractionError:
+        return ""
+    return " through VEO_PROXY" if proxies and proxies.get("https") else ""
+
+
+def _route_line():
+    """'route: api=proxy files=proxy' and so on, from the same routing function the requests use."""
+    def kind(url):
+        p = _proxies_for(url)
+        return "proxy" if p and p.get("https") else "direct"
+    return f"route: api={kind(API_URL)} files={kind('https://c.veocdn.com/')}"
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -102,7 +203,7 @@ def _api_json(path, what, trace):
     try:
         r = _get_retrying(url, API_HEADERS)
     except requests.exceptions.RequestException as e:
-        raise _fail(f"Could not reach VEO's match API: {type(e).__name__}", what, "unreachable")
+        raise _fail(f"Could not reach VEO's match API{_via(url)}: {type(e).__name__}", what.replace(" ", "-"), "unreachable") from None
     try:
         status = r.status_code
         if status != 200:
@@ -121,12 +222,10 @@ def _api_json(path, what, trace):
 # ── file choice ─────────────────────────────────────────────────────────────
 
 def _host_ok(url):
-    try:
-        p = urlsplit(url)
-    except ValueError:
+    host = _agreed_host(url)
+    if not host:
         return False
-    host = (p.hostname or "").lower()
-    return p.scheme == "https" and (host == "c.veocdn.com" or host.endswith(".veocdn.com"))
+    return urlsplit(url).scheme == "https" and (host == "c.veocdn.com" or host.endswith(".veocdn.com"))
 
 
 def _mime(row):
@@ -373,7 +472,7 @@ def _stream_to(url, part, progress, callback, state):
     try:
         r = _http_get(url, headers, stream=True, timeout=FILE_TIMEOUT)
     except requests.exceptions.RequestException as e:
-        raise _Retry(f"could not reach {host}: {type(e).__name__}")
+        raise _Retry(f"could not reach {host}: {type(e).__name__}") from None
     try:
         code = r.status_code
         if code >= 500:
@@ -410,7 +509,7 @@ def _stream_to(url, part, progress, callback, state):
                     if callback:
                         callback(progress)
             except (urllib3.exceptions.HTTPError, requests.exceptions.RequestException, OSError) as e:
-                raise _Retry(f"{host} dropped the connection: {type(e).__name__}")
+                raise _Retry(f"{host} dropped the connection: {type(e).__name__}") from None
     finally:
         r.close()
     if state["have"] != total:
@@ -479,6 +578,12 @@ def check(url, out=print):
     import urllib3
     out(f"VEO check: python {sys.version.split()[0]} {ssl.OPENSSL_VERSION} requests {requests.__version__} "
         f"urllib3 {urllib3.__version__}")
+    try:
+        out(_route_line())
+    except ExtractionError as e:
+        out(str(e))
+        out(f"RESULT FAIL {e.stage} {e.status}")
+        return 1
     trace = []
     try:
         result = VeoExtractor()._extract(url, trace)
@@ -504,6 +609,10 @@ def check(url, out=print):
             got = len(r.raw.read(1024, decode_content=True)) if code in (200, 206) else 0
         finally:
             r.close()
+    except ExtractionError as e:
+        out(str(e))
+        out(f"RESULT FAIL {getattr(e, 'stage', 'file')} {getattr(e, 'status', '-')}")
+        return 1
     except requests.exceptions.RequestException as e:
         out(f"file: {host} unreachable ({type(e).__name__})")
         out("RESULT FAIL file unreachable")
